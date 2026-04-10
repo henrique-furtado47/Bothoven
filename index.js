@@ -70,6 +70,7 @@ function ytDlpOptions(extraOptions = {}) {
   return {
     noPlaylist: true,
     quiet: true,
+    jsRuntimes: process.env.YTDLP_JS_RUNTIMES || "node",
     ...extraOptions,
   };
 }
@@ -87,9 +88,9 @@ function buildCookieOptionCandidates() {
     candidates.push({ cookiesFromBrowser: browserFromEnv });
   } else {
     candidates.push(
-      { cookiesFromBrowser: "chrome" },
-      { cookiesFromBrowser: "edge" },
       { cookiesFromBrowser: "firefox" },
+      { cookiesFromBrowser: "edge" },
+      { cookiesFromBrowser: "chrome" },
     );
   }
 
