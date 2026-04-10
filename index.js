@@ -4,19 +4,28 @@ const {
   REST,
   Routes,
   SlashCommandBuilder,
+  MessageFlags,
 } = require("discord.js");
 const {
   joinVoiceChannel,
   createAudioPlayer,
   createAudioResource,
   AudioPlayerStatus,
-  getVoiceConnection,
   StreamType,
 } = require("@discordjs/voice");
-const ytdl = require("@distube/ytdl-core");
+const https = require("https");
+const ytDlp = require("yt-dlp-exec");
 const YouTube = require("youtube-sr").default;
+const ffmpegPath = require("ffmpeg-static");
 const fs = require("fs");
 const path = require("path");
+
+if (!ffmpegPath) {
+  console.error("❌ FFmpeg não foi encontrado.");
+  process.exit(1);
+}
+
+process.env.FFMPEG_PATH = ffmpegPath;
 
 // Carregar token do .env
 const envPath = path.join(__dirname, ".env");
@@ -44,7 +53,102 @@ function getQueue(guildId) {
       playing: false,
     });
   }
+
   return queues.get(guildId);
+}
+
+function isUrl(input) {
+  try {
+    new URL(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ytDlpOptions(extraOptions = {}) {
+  const options = {
+    noPlaylist: true,
+    quiet: true,
+    ...extraOptions,
+  };
+
+  const cookiesPath = path.join(__dirname, "cookies.txt");
+  if (fs.existsSync(cookiesPath)) {
+    options.cookies = cookiesPath;
+  }
+
+  return options;
+}
+
+async function getVideoInfo(input) {
+  if (isUrl(input)) {
+    const info = await ytDlp(input, ytDlpOptions({
+      dumpSingleJson: true,
+      skipDownload: true,
+    }));
+
+    return {
+      title: info.title || "Vídeo do YouTube",
+      url: info.webpage_url || input,
+    };
+  }
+
+  const results = await YouTube.search(input, {
+    limit: 1,
+    type: "video",
+  });
+
+  if (results.length === 0) {
+    return null;
+  }
+
+  return {
+    title: results[0].title,
+    url: results[0].url,
+  };
+}
+
+async function resolveAudioStream(videoUrl) {
+  const audioUrl = await ytDlp(
+    videoUrl,
+    ytDlpOptions({
+      getUrl: true,
+      format: "bestaudio/best",
+      retries: 10,
+      fragmentRetries: 10,
+    }),
+  );
+
+  const resolvedUrl = String(audioUrl).trim().split("\n")[0];
+
+  if (!resolvedUrl) {
+    throw new Error("Não foi possível resolver a URL do áudio.");
+  }
+
+  return new Promise((resolve, reject) => {
+    const request = https.get(resolvedUrl, (response) => {
+      if (
+        response.statusCode &&
+        response.statusCode >= 300 &&
+        response.statusCode < 400 &&
+        response.headers.location
+      ) {
+        const redirectedUrl = new URL(response.headers.location, resolvedUrl).toString();
+        resolve(resolveAudioStream(redirectedUrl));
+        return;
+      }
+
+      if (response.statusCode !== 200) {
+        reject(new Error(`Status code: ${response.statusCode}`));
+        return;
+      }
+
+      resolve(response);
+    });
+
+    request.on("error", reject);
+  });
 }
 
 // Registrar slash commands
@@ -77,6 +181,7 @@ const commands = [
 
 async function registerCommands() {
   const rest = new REST({ version: "10" }).setToken(TOKEN);
+
   try {
     console.log("🔄 Registrando slash commands...");
     await rest.put(Routes.applicationCommands(client.user.id), {
@@ -105,11 +210,16 @@ async function playSong(guildId, interaction) {
   queue.playing = true;
 
   try {
-    const stream = ytdl(song.url, {
-      filter: "audioonly",
-      quality: "highestaudio",
-      highWaterMark: 1 << 25,
+    const stream = await resolveAudioStream(song.url);
+
+    stream.on("error", (err) => {
+      console.error("Erro no stream:", err.message);
+      queue.songs.shift();
+      void playSong(guildId, interaction).catch((playError) => {
+        console.error("Erro ao avançar a fila:", playError);
+      });
     });
+
     const resource = createAudioResource(stream, {
       inputType: StreamType.Arbitrary,
     });
@@ -136,32 +246,24 @@ client.on("interactionCreate", async (interaction) => {
   // --- PLAY ---
   if (commandName === "play") {
     const voiceChannel = interaction.member?.voice?.channel;
+
     if (!voiceChannel) {
       return interaction.reply({
         content: "❌ Você precisa estar em um canal de voz!",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
     await interaction.deferReply();
 
-    const input = interaction.options.getString("url");
+    const input = interaction.options.getString("url", true);
     let songInfo;
 
     try {
-      // Verificar se é URL ou termo de busca
-      if (ytdl.validateURL(input)) {
-        const info = await ytdl.getBasicInfo(input);
-        songInfo = {
-          title: info.videoDetails.title,
-          url: info.videoDetails.video_url,
-        };
-      } else {
-        const results = await YouTube.search(input, { limit: 1, type: "video" });
-        if (results.length === 0) {
-          return interaction.editReply("❌ Nenhum resultado encontrado.");
-        }
-        songInfo = { title: results[0].title, url: results[0].url };
+      songInfo = await getVideoInfo(input);
+
+      if (!songInfo) {
+        return interaction.editReply("❌ Nenhum resultado encontrado.");
       }
     } catch (err) {
       console.error("Erro na busca:", err);
@@ -183,13 +285,17 @@ client.on("interactionCreate", async (interaction) => {
 
       queue.player.on(AudioPlayerStatus.Idle, () => {
         queue.songs.shift();
-        playSong(guildId, interaction);
+        void playSong(guildId, interaction).catch((err) => {
+          console.error("Erro ao tocar próxima música:", err);
+        });
       });
 
       queue.player.on("error", (err) => {
         console.error("Erro no player:", err);
         queue.songs.shift();
-        playSong(guildId, interaction);
+        void playSong(guildId, interaction).catch((playError) => {
+          console.error("Erro ao avançar a fila:", playError);
+        });
       });
     }
 
@@ -206,12 +312,14 @@ client.on("interactionCreate", async (interaction) => {
   // --- SKIP ---
   if (commandName === "skip") {
     const queue = getQueue(guildId);
+
     if (!queue.playing) {
       return interaction.reply({
         content: "❌ Não tem nada tocando.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
+
     queue.player.stop();
     await interaction.reply("⏭️ Música pulada!");
   }
@@ -219,12 +327,14 @@ client.on("interactionCreate", async (interaction) => {
   // --- STOP ---
   if (commandName === "stop") {
     const queue = getQueue(guildId);
+
     if (!queue.connection) {
       return interaction.reply({
         content: "❌ O bot não está conectado.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
+
     queue.songs = [];
     queue.player?.stop();
     queue.connection?.destroy();
@@ -235,28 +345,33 @@ client.on("interactionCreate", async (interaction) => {
   // --- QUEUE ---
   if (commandName === "queue") {
     const queue = getQueue(guildId);
+
     if (queue.songs.length === 0) {
       return interaction.reply({
         content: "📭 A fila está vazia.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
+
     const list = queue.songs
       .map((s, i) => `${i === 0 ? "▶️" : `${i}.`} ${s.title}`)
       .slice(0, 10)
       .join("\n");
+
     await interaction.reply(`🎶 **Fila de músicas:**\n${list}`);
   }
 
   // --- PAUSE ---
   if (commandName === "pause") {
     const queue = getQueue(guildId);
+
     if (!queue.playing) {
       return interaction.reply({
         content: "❌ Não tem nada tocando.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
+
     queue.player.pause();
     await interaction.reply("⏸️ Música pausada!");
   }
@@ -264,12 +379,14 @@ client.on("interactionCreate", async (interaction) => {
   // --- RESUME ---
   if (commandName === "resume") {
     const queue = getQueue(guildId);
+
     if (!queue.player) {
       return interaction.reply({
         content: "❌ Não tem nada para retomar.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
+
     queue.player.unpause();
     await interaction.reply("▶️ Música retomada!");
   }
