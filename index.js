@@ -67,26 +67,85 @@ function isUrl(input) {
 }
 
 function ytDlpOptions(extraOptions = {}) {
-  const options = {
+  return {
     noPlaylist: true,
     quiet: true,
     ...extraOptions,
   };
+}
 
+function buildCookieOptionCandidates() {
+  const candidates = [];
   const cookiesPath = path.join(__dirname, "cookies.txt");
+
   if (fs.existsSync(cookiesPath)) {
-    options.cookies = cookiesPath;
+    candidates.push({ cookies: cookiesPath });
   }
 
-  return options;
+  const browserFromEnv = process.env.YTDLP_COOKIES_FROM_BROWSER?.trim();
+  if (browserFromEnv) {
+    candidates.push({ cookiesFromBrowser: browserFromEnv });
+  } else {
+    candidates.push(
+      { cookiesFromBrowser: "chrome" },
+      { cookiesFromBrowser: "edge" },
+      { cookiesFromBrowser: "firefox" },
+    );
+  }
+
+  candidates.push({});
+  return candidates;
+}
+
+function toErrorMessage(error) {
+  return (
+    error?.stderr?.split("\n").slice(-1)[0] ||
+    error?.shortMessage ||
+    error?.message ||
+    String(error)
+  );
+}
+
+async function getHttpStream(url, redirectCount = 0) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(url, (response) => {
+      const statusCode = response.statusCode || 0;
+
+      if (statusCode >= 300 && statusCode < 400 && response.headers.location) {
+        if (redirectCount >= 5) {
+          reject(new Error("Too many redirects while opening audio stream."));
+          return;
+        }
+
+        const redirectedUrl = new URL(
+          response.headers.location,
+          url,
+        ).toString();
+        resolve(getHttpStream(redirectedUrl, redirectCount + 1));
+        return;
+      }
+
+      if (statusCode !== 200) {
+        reject(new Error(`Status code: ${statusCode}`));
+        return;
+      }
+
+      resolve(response);
+    });
+
+    request.on("error", reject);
+  });
 }
 
 async function getVideoInfo(input) {
   if (isUrl(input)) {
-    const info = await ytDlp(input, ytDlpOptions({
-      dumpSingleJson: true,
-      skipDownload: true,
-    }));
+    const info = await ytDlp(
+      input,
+      ytDlpOptions({
+        dumpSingleJson: true,
+        skipDownload: true,
+      }),
+    );
 
     return {
       title: info.title || "Vídeo do YouTube",
@@ -110,15 +169,32 @@ async function getVideoInfo(input) {
 }
 
 async function resolveAudioStream(videoUrl) {
-  const audioUrl = await ytDlp(
-    videoUrl,
-    ytDlpOptions({
-      getUrl: true,
-      format: "bestaudio/best",
-      retries: 10,
-      fragmentRetries: 10,
-    }),
-  );
+  const errors = [];
+  let audioUrl = null;
+
+  for (const cookieOptions of buildCookieOptionCandidates()) {
+    try {
+      audioUrl = await ytDlp(
+        videoUrl,
+        ytDlpOptions({
+          getUrl: true,
+          format: "bestaudio/best",
+          retries: 10,
+          fragmentRetries: 10,
+          ...cookieOptions,
+        }),
+      );
+      break;
+    } catch (error) {
+      errors.push(toErrorMessage(error));
+    }
+  }
+
+  if (!audioUrl) {
+    throw new Error(
+      `Não foi possível acessar o YouTube. Configure cookies.txt ou YTDLP_COOKIES_FROM_BROWSER. Último erro: ${errors.at(-1) || "desconhecido"}`,
+    );
+  }
 
   const resolvedUrl = String(audioUrl).trim().split("\n")[0];
 
@@ -126,29 +202,7 @@ async function resolveAudioStream(videoUrl) {
     throw new Error("Não foi possível resolver a URL do áudio.");
   }
 
-  return new Promise((resolve, reject) => {
-    const request = https.get(resolvedUrl, (response) => {
-      if (
-        response.statusCode &&
-        response.statusCode >= 300 &&
-        response.statusCode < 400 &&
-        response.headers.location
-      ) {
-        const redirectedUrl = new URL(response.headers.location, resolvedUrl).toString();
-        resolve(resolveAudioStream(redirectedUrl));
-        return;
-      }
-
-      if (response.statusCode !== 200) {
-        reject(new Error(`Status code: ${response.statusCode}`));
-        return;
-      }
-
-      resolve(response);
-    });
-
-    request.on("error", reject);
-  });
+  return getHttpStream(resolvedUrl);
 }
 
 // Registrar slash commands
